@@ -11,7 +11,8 @@ CTX = "Some Check (part 1/2), v1.0: x+y_z-w"
 PRIVATE_URL = "https://api.github.com/repos/owner-x/repo-y/"
 
 
-def run_report(mode, code, status=None, pr="", log=None, stub_code=201, routes=None, sha=SHA):
+def run_report(mode, code, status=None, pr="", log=None, stub_code=201, routes=None, sha=SHA,
+               delays="", extra_env=None):
     with tempfile.TemporaryDirectory() as d:
         out = os.path.join(d, "out")
         os.makedirs(out)
@@ -26,7 +27,9 @@ def run_report(mode, code, status=None, pr="", log=None, stub_code=201, routes=N
         env = dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"], STUB_DIR=d,
                    PRIVATE_REPO="owner-x/repo-y", PRIVATE_TOKEN="tok-synthetic", SHA=sha,
                    SUITE_CODE=code, OUT=out, PR=pr, GITHUB_SERVER_URL="https://example.invalid",
-                   GITHUB_REPOSITORY="pub/pub", GITHUB_RUN_ID="42")
+                   GITHUB_REPOSITORY="pub/pub", GITHUB_RUN_ID="42",
+                   REPORT_RETRY_DELAYS=delays)
+        env.update(extra_env or {})
         r = subprocess.run(["bash", SCRIPT, mode], capture_output=True, text=True, env=env)
         posts = []
         for c in stubcurl.calls(d):
@@ -132,6 +135,81 @@ class Report(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         self.assertIn("http 403", r.stdout + r.stderr)
 
+    # Retry and diagnostics for a refused post (403/429/5xx). The delays are set short here
+    # (REPORT_RETRY_DELAYS); the default is "15 45 90" seconds. Tests that are not about
+    # retrying run with no retries (delays "").
+    def test_refused_post_is_retried_then_succeeds(self):
+        routes = [["POST", PRIVATE_URL, 403, '{"message":"You have exceeded a secondary rate limit for owner-x/repo-y"}',
+                   "", 2]]
+        r, posts = run_report("final", "s01", {"state": "success", "description": "PASS"}, routes=routes,
+                              delays="0 0 0")
+        self.assertEqual(len(statuses(posts)), 3)   # two refused, the third recorded
+        self.assertEqual(r.returncode, 0)
+        text = r.stdout + r.stderr
+        self.assertIn("http 403, try 1, reason secondary-rate-limit", text)
+        self.assertIn("http 403, try 2, reason secondary-rate-limit", text)
+        self.assertIn("reported: status", text)
+        for needle in ("owner-x", "repo-y", "exceeded", SHA, "tok-synthetic"):
+            self.assertNotIn(needle, text, needle)
+
+    def test_persistent_refusal_stops_after_four_posts_and_is_red(self):
+        r, posts = run_report("final", "s01", {"state": "success", "description": "PASS"}, stub_code=403,
+                              delays="0 0 0")
+        self.assertEqual(len(statuses(posts)), 4)   # the first try plus three retries
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("http 403, try 4", r.stdout + r.stderr)
+
+    def test_no_delays_means_no_retry(self):
+        r, posts = run_report("final", "s01", {"state": "success", "description": "PASS"}, stub_code=403)
+        self.assertEqual(len(statuses(posts)), 1)
+
+    def test_answer_that_is_not_retryable_is_posted_once(self):
+        for code in (401, 404, 422):
+            r, posts = run_report("final", "s01", {"state": "success", "description": "PASS"}, stub_code=code,
+                                  delays="0 0 0")
+            self.assertEqual(len(statuses(posts)), 1, code)
+            self.assertNotEqual(r.returncode, 0)
+
+    def test_server_error_is_retried(self):
+        routes = [["POST", PRIVATE_URL, 502, "", "", 1]]
+        r, posts = run_report("final", "s01", {"state": "success", "description": "PASS"}, routes=routes,
+                              delays="0")
+        self.assertEqual(len(statuses(posts)), 2)
+        self.assertEqual(r.returncode, 0)
+
+    def test_odd_delays_value_is_ignored_and_not_executed(self):
+        # not digits and spaces: falls back to the default, which is not reached on a 2xx answer
+        r, posts = run_report("final", "s01", {"state": "success", "description": "PASS"},
+                              delays="0; touch /tmp/never-created-by-report")
+        self.assertEqual(len(statuses(posts)), 1)
+        self.assertEqual(r.returncode, 0)
+        self.assertFalse(os.path.exists("/tmp/never-created-by-report"))
+
+    def test_rate_limit_headers_are_printed_as_numbers_and_ids_only(self):
+        hdrs = ("retry-after: 7\\nx-ratelimit-remaining: 0\\nx-ratelimit-resource: core\\n"
+                "x-github-request-id: AB12:34CD\\nx-ratelimit-limit: https://evil.invalid/owner-x\\n"
+                "set-cookie: secret=1")
+        r, posts = run_report("final", "s01", {"state": "success", "description": "PASS"}, stub_code=403,
+                              delays="0", extra_env={"STUB_HEADERS": hdrs})
+        text = r.stdout + r.stderr
+        self.assertIn("retry-after: 7", text)
+        self.assertIn("x-ratelimit-remaining: 0", text)
+        self.assertIn("x-ratelimit-resource: core", text)
+        self.assertIn("x-github-request-id: AB12:34CD", text)
+        for needle in ("evil.invalid", "owner-x", "secret", "set-cookie"):
+            self.assertNotIn(needle, text, needle)
+        for line in text.splitlines():
+            self.assertRegex(line, r"^::warning::report failed, http [0-9a-z-]+, try [0-9], reason [A-Za-z-]+, ")
+
+    def test_response_body_is_never_printed(self):
+        routes = [["POST", PRIVATE_URL, 403, '{"message":"Bad credentials","documentation_url":"https://x.invalid/owner-x"}']]
+        r, posts = run_report("final", "s01", {"state": "success", "description": "PASS"}, routes=routes,
+                              delays="0")
+        text = r.stdout + r.stderr
+        self.assertIn("reason Bad-credentials", text)
+        for needle in ("documentation_url", "x.invalid", "owner-x", "{"):
+            self.assertNotIn(needle, text, needle)
+
     # M4: only fixed words and status codes reach the public log.
     def test_output_has_fixed_words_only(self):
         for mode, code in (("pending", "c03"), ("pending", "s01"), ("final", "c03"), ("final", "s01")):
@@ -139,7 +217,7 @@ class Report(unittest.TestCase):
                                   pr="12", log="tail text")
             text = r.stdout + r.stderr
             for line in text.splitlines():
-                self.assertRegex(line, r"^(reported: (status|marker|comment)|::warning::report failed, http [0-9a-z-]+)$")
+                self.assertRegex(line, r"^(reported: (status|marker|comment)|::warning::report failed, http [0-9a-z-]+(, try [0-9], reason [A-Za-z-]+, .*)?)$")
             for needle in (SHA, "12", "owner-x", "repo-y", "tok-synthetic", "42", "statuses", "Some Check"):
                 self.assertNotIn(needle, text, needle)
 

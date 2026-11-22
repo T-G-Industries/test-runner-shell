@@ -2,7 +2,8 @@
 # Write the result back to the PRIVATE repository: a commit status on the exact
 # SHA, and (optional) one comment with the log tail on the pull request. The
 # private repository is the only place the detail goes. HTTP failures print the
-# status code only, never the response body.
+# status code, a request id, rate-limit numbers and one word from a closed list, never
+# the response body.
 #
 # Status names: a suite code (sNN) reports under live/sNN. A check code (cNN) reports
 # under the context name found in status.json (already validated by sanitize.py and
@@ -25,10 +26,43 @@ case "$mode" in pending|final) ;; *) bad;; esac
 api="https://api.github.com/repos/${PRIVATE_REPO}"
 url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
 post() {  # $1 path, $2 json file, $3 fixed label; returns 0 on a 2xx answer
-  local code
-  code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $PRIVATE_TOKEN" \
-    -H "Accept: application/vnd.github+json" --data-binary "@$2" "$api/$1" 2>/dev/null) || code=curl-error
-  case "$code" in 2*) echo "reported: $3"; return 0;; *) echo "::warning::report failed, http $code"; return 1;; esac
+  # A refused post (403/429/5xx) is retried up to 4 times, waiting retry-after when GitHub
+  # sends it (else 15, 45, 90 s; never more than 120 s). The response is read into the
+  # runner's temp area and only FIXED WORDS are printed: the rate-limit headers (numbers),
+  # a request id, and one word from a closed list matched in the body. The body itself is
+  # never printed (it can carry names).
+  local code try=0 hdr body wait reason delays d dl
+  # REPORT_RETRY_DELAYS: seconds to wait before each retry, space separated (default "15 45 90").
+  # Digits and spaces only, else the default. Its word count is the number of retries.
+  delays="${REPORT_RETRY_DELAYS-15 45 90}"
+  [[ $delays =~ ^[0-9\ ]{0,40}$ ]] || delays="15 45 90"
+  read -ra dl <<< "$delays"
+  hdr="$OUT/post.hdr"; body="$OUT/post.body"
+  while :; do
+    code=$(curl -sS -o "$body" -D "$hdr" -w '%{http_code}' -X POST -H "Authorization: Bearer $PRIVATE_TOKEN" \
+      -H "Accept: application/vnd.github+json" --data-binary "@$2" "$api/$1" 2>/dev/null) || code=curl-error
+    case "$code" in 2*) echo "reported: $3"; return 0;; esac
+    reason=other
+    if [ -f "$body" ]; then
+      for w in "secondary rate limit" "rate limit exceeded" "Bad credentials" "Resource not accessible" \
+               "abuse" "Not Found" "Forbidden" "Repository rule" "token expired"; do
+        if grep -qiF -- "$w" "$body" 2>/dev/null; then reason=${w// /-}; break; fi
+      done
+    fi
+    echo "::warning::report failed, http $code, try $((try+1)), reason $reason, $(
+      tr -d '\r' < "$hdr" 2>/dev/null | grep -iE '^(x-ratelimit-(limit|remaining|used|reset|resource)|retry-after|x-github-request-id):' \
+        | grep -E '^[A-Za-z-]+: [A-Za-z0-9:_-]{1,40}$' | tr '\n' ' ')"
+    case "$code" in 403|429|500|502|503|504|curl-error) ;; *) return 1;; esac
+    try=$((try+1))
+    [ "$try" -le "${#dl[@]}" ] || return 1
+    wait=${dl[$((try-1))]}
+    if [ -z "${REPORT_RETRY_DELAYS+x}" ]; then   # default delays: honour retry-after
+      d=$(tr -d '\r' < "$hdr" 2>/dev/null | sed -n 's/^[Rr]etry-[Aa]fter: *\([0-9]\{1,3\}\) *$/\1/p' | head -n 1)
+      [ -z "$d" ] || wait=$d
+    fi
+    [ "$wait" -le 120 ] || wait=120
+    sleep "$wait"
+  done
 }
 mkdir -p "$OUT"
 if [ "$mode" = pending ]; then
