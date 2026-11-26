@@ -72,6 +72,21 @@ case "$code" in
     ;;
   *)
     : "${PRIVATE_TOKEN:?}"
+    # Rate-limit guard: the suite's image download shares this token's hourly API budget. Reading
+    # /rate_limit is free (it does not count). When under 60 calls remain, wait for the reset
+    # (at most 3700 s) instead of starting a run that would fail setup with a 403.
+    rl_json="$(curl -sS --max-time 20 -H "Authorization: Bearer $PRIVATE_TOKEN" \
+        -H 'Accept: application/vnd.github+json' https://api.github.com/rate_limit 2>/dev/null || true)"
+    rl_wait="$(printf '%s' "$rl_json" | python3 -I -c 'import json,sys,time
+try:
+    c = json.load(sys.stdin)["resources"]["core"]
+    print(max(0, min(3700, int(c["reset"]) - int(time.time()) + 3)) if int(c["remaining"]) < 60 else 0)
+except Exception:
+    print(0)' 2>/dev/null || echo 0)"
+    if [ "${rl_wait:-0}" -gt 0 ] 2>/dev/null; then
+      echo "API budget nearly spent; waiting ${rl_wait}s for the window to reset before the setup."
+      sleep "$rl_wait"
+    fi
     ( cd "$work" && RELEASE_TOKEN="$PRIVATE_TOKEN" RESULT_JSON="$OUT/result.json" \
       bash scripts/public-runner.sh "$code" ) >"$OUT/run.log" 2>&1
     rc=$?

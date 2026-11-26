@@ -4,7 +4,8 @@ make_stub(dir) writes an executable `curl` into dir. The stub reads $STUB_DIR/ro
 (a list of [method, url-substring, http-code, body] with an optional fifth element, a
 substring that must occur in the request body, and an optional sixth, the number of matching
 calls it answers before it stops matching) and answers with the first match (404 if none). Every call is appended to
-$STUB_DIR/calls.jsonl.
+$STUB_DIR/calls.jsonl. With STUB_BODY_STDOUT set, a call without -o prints the body (as curl
+does) instead of the status code.
 """
 import json
 import os
@@ -56,7 +57,10 @@ if hdr_out and os.environ.get("STUB_HEADERS"):
 if out and out != "/dev/null":
     with open(out, "w") as f:
         f.write(body if isinstance(body, str) else json.dumps(body))
-sys.stdout.write(str(code))
+if out is None and os.environ.get("STUB_BODY_STDOUT"):   # curl without -o prints the body; opt-in
+    sys.stdout.write(body if isinstance(body, str) else json.dumps(body))
+else:
+    sys.stdout.write(str(code))
 '''
 
 

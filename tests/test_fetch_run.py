@@ -1,7 +1,9 @@
-import json, os, subprocess, sys, tempfile, unittest
+import json, os, subprocess, sys, tempfile, time, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.path.join(HERE, "..", "scripts")
+sys.path.insert(0, HERE)
+import stubcurl  # noqa: E402
 TOKEN = "tok-synthetic-value"
 GIT = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
@@ -139,7 +141,7 @@ SECRET_ENV = ("RELEASE_TOKEN", "PRIVATE_TOKEN", "PRIVATE_REPO", "GITHUB_ENV", "G
 
 
 class Helpers:
-    def run_script(self, d, work, code, extra=None, drop_token=False):
+    def run_script(self, d, work, code, extra=None, drop_token=False, budget=None):
         out = os.path.join(d, "out")
         env = {"PRIVATE_TOKEN": TOKEN, "PRIVATE_REPO": "owner-x/repo-y", "OUT": out,
                "ENVDUMP": os.path.join(d, "env.txt"), "GITHUB_ENV": "/nonexistent/env",
@@ -150,8 +152,28 @@ class Helpers:
                "ACTIONS_RUNTIME_TOKEN": "rt-" + TOKEN, "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "id-" + TOKEN,
                "ACTIONS_ID_TOKEN_REQUEST_URL": "https://example.invalid/id",
                "ACTIONS_CACHE_URL": "https://example.invalid/c", "ACTIONS_RESULTS_URL": "https://example.invalid/r"}
+        env.update(self.curl_budget(d, **(budget or {})))
         env.update(extra or {})
         return sh(["bash", os.path.join(SCRIPTS, "run-private.sh"), work, code], env=env, check=False), out
+
+    def curl_budget(self, d, remaining=5000, reset_in=3600, status=200, body=None):
+        """curl and sleep stubs first on PATH, so no test reaches the network or really sleeps.
+        curl answers GET .../rate_limit with the given core budget; sleep only records its argument."""
+        bindir = os.path.join(d, "bin")
+        stub_dir = os.path.join(d, "stub")
+        os.makedirs(bindir, exist_ok=True)
+        os.makedirs(stub_dir, exist_ok=True)
+        if body is None:
+            body = {"resources": {"core": {"limit": 5000, "remaining": remaining,
+                                           "reset": int(time.time()) + reset_in}}}
+        stubcurl.make_stub(bindir)
+        stubcurl.set_routes(stub_dir, [["GET", "/rate_limit", status, body]])
+        sleep = os.path.join(bindir, "sleep")
+        with open(sleep, "w") as f:
+            f.write('#!/bin/sh\necho "$1" >> "$STUB_DIR/sleep.log"\n')
+        os.chmod(sleep, 0o755)
+        return {"PATH": bindir + os.pathsep + os.environ["PATH"], "STUB_DIR": stub_dir,
+                "STUB_BODY_STDOUT": "1"}
 
     def read(self, d, name):
         with open(os.path.join(d, name)) as f:
@@ -438,6 +460,72 @@ class Run(Helpers, unittest.TestCase):
             work = make_work(d, {"scripts/public-runner.sh": EVIL_ENTRY}, {"README": "x"})
             self.run_script(d, work, "s05")
             self.assertEqual(self.read(d, "env.txt.who").strip(), "pr-entry")
+
+
+class RateLimitGuard(Helpers, unittest.TestCase):
+    """A suite code waits for the token's core API budget to reset before its setup (scripts/run-private.sh)."""
+
+    def sleeps(self, d):
+        p = os.path.join(d, "stub", "sleep.log")
+        if not os.path.exists(p):
+            return []
+        with open(p) as f:
+            return [int(x) for x in f.read().split()]
+
+    def test_suite_waits_for_the_reset_when_under_60_calls_remain(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = make_work(d, MAIN, MAIN)
+            r, out = self.run_script(d, work, "s01", budget={"remaining": 0, "reset_in": 5})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            waits = self.sleeps(d)
+            self.assertEqual(len(waits), 1, waits)
+            self.assertTrue(6 <= waits[0] <= 9, waits)  # reset 5 s ahead, plus the 3 s margin
+            self.assertIn("API budget nearly spent; waiting %ds" % waits[0], r.stdout)
+            self.assertEqual(self.read(d, "env.txt.code").strip(), "s01")  # the run starts after the wait
+            self.assertEqual(self.read(d, "out/exit_code").strip(), "0")
+            calls = stubcurl.calls(os.path.join(d, "stub"))
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(calls[0]["url"].endswith("/rate_limit"), calls[0]["url"])
+            self.assertEqual(calls[0]["auth"], "Bearer " + TOKEN)
+            self.assertNotIn(TOKEN, r.stdout + r.stderr)
+
+    def test_the_threshold_is_under_60_calls(self):
+        for remaining, waits in ((59, 1), (60, 0)):
+            with tempfile.TemporaryDirectory() as d:
+                work = make_work(d, MAIN, MAIN)
+                r, out = self.run_script(d, work, "s01", budget={"remaining": remaining, "reset_in": 5})
+                self.assertEqual(r.returncode, 0, remaining)
+                self.assertEqual(len(self.sleeps(d)), waits, remaining)
+
+    def test_no_wait_when_the_budget_is_plenty(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = make_work(d, MAIN, MAIN)
+            r, out = self.run_script(d, work, "s01", budget={"remaining": 5000})
+            self.assertEqual(self.sleeps(d), [])
+            self.assertNotIn("API budget", r.stdout)
+            self.assertEqual(self.read(d, "out/exit_code").strip(), "0")
+
+    def test_the_wait_is_capped_at_3700_seconds(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = make_work(d, MAIN, MAIN)
+            self.run_script(d, work, "s01", budget={"remaining": 0, "reset_in": 100000})
+            self.assertEqual(self.sleeps(d), [3700])
+
+    def test_an_unreadable_rate_limit_does_not_block_the_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = make_work(d, MAIN, MAIN)
+            r, out = self.run_script(d, work, "s01", budget={"status": 401, "body": {"message": "Bad credentials"}})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(self.sleeps(d), [])
+            self.assertEqual(self.read(d, "env.txt.code").strip(), "s01")
+            self.assertEqual(self.read(d, "out/exit_code").strip(), "0")
+
+    def test_check_codes_never_read_the_rate_limit(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = make_work(d, MAIN, MAIN)
+            r, out = self.run_script(d, work, "c01", budget={"remaining": 0, "reset_in": 5})
+            self.assertEqual(self.sleeps(d), [])
+            self.assertEqual(stubcurl.calls(os.path.join(d, "stub")), [])
 
 
 if __name__ == "__main__":
