@@ -131,7 +131,7 @@ class Live(unittest.TestCase):
     def test_validate_is_first_and_checks_all_three_inputs(self):
         self.assertEqual(self.steps[0].get("id"), "validate")
         run = self.steps[0]["run"]
-        for needle in ("[0-9a-f]{40}", "^(s[0-9]{2}|s62[a-d]|c[0-9]{2})$", "[0-9]{1,6}"):
+        for needle in ("[0-9a-f]{40}", "^(s[0-9]{2}|s1[0-9]{2}|s62[a-d]|c[0-9]{2})$", "[0-9]{1,6}"):
             self.assertIn(needle, run)
 
     def test_suite_code_accepts_s_nn_the_s62_shards_and_c_nn_only(self):
